@@ -3,13 +3,14 @@ import { Type } from "@sinclair/typebox";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const QRCode = require("qrcode");
 
-const DEFAULT_SHORTENER_DIR = "/Users/joel/Code/joelhooks/joel-dev-link-shortener";
+const DEFAULT_SHORTENER_DIR = path.join(homedir(), "Code/joelhooks/joel-dev-link-shortener");
 const DEFAULT_REPO = "joelhooks/joel-dev-link-shortener";
 const DEFAULT_BRANCH = "master";
 const DEFAULT_BASE_URL = "https://joel.dev";
@@ -175,6 +176,10 @@ async function createShortlinkQr(params: {
   const repo = params.repo ?? DEFAULT_REPO;
   const branch = params.branch ?? DEFAULT_BRANCH;
   const shortenerDir = params.shortener_dir ?? DEFAULT_SHORTENER_DIR;
+  const clipboard = params.clipboard ?? (process.platform === "darwin");
+  if (clipboard && process.platform !== "darwin") {
+    throw new Error("PNG clipboard copy requires macOS; pass clipboard: false to write the QR files only.");
+  }
   const shortUrl = `${DEFAULT_BASE_URL}/${slug}`;
   const label = `joel-dev-${slug.replace(/\//g, "-")}-rounded-${size}-${background}`;
   const svg = path.join(outDir, `${label}.svg`);
@@ -184,7 +189,7 @@ async function createShortlinkQr(params: {
   const redirectsPath = upsertRedirect(shortenerDir, slug, targetUrl);
   writeRoundedSvg(shortUrl, svg, size, background);
   renderPng(svg, png);
-  if (params.clipboard ?? true) copyPngToClipboard(png);
+  if (clipboard) copyPngToClipboard(png);
 
   let commitUrl: string | undefined;
   if (params.push ?? false) {
@@ -208,7 +213,7 @@ async function createShortlinkQr(params: {
     });
   }
 
-  return { slug, shortUrl, targetUrl, png, svg, background, size, copiedToClipboard: params.clipboard ?? true, pushed: params.push ?? false, commitUrl, brain };
+  return { slug, shortUrl, targetUrl, png, svg, background, size, copiedToClipboard: clipboard, pushed: params.push ?? false, commitUrl, brain };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -224,7 +229,7 @@ export default function (pi: ExtensionAPI) {
       background: Type.Optional(Type.Union([Type.Literal("transparent"), Type.Literal("white"), Type.Literal("black")], { description: "QR background. black produces white code. Default transparent" })),
       out_dir: Type.Optional(Type.String({ description: "Output directory relative to cwd. Default resources/qr" })),
       push: Type.Optional(Type.Boolean({ description: "Commit _redirects to GitHub as shitratgit[bot]. Default false" })),
-      clipboard: Type.Optional(Type.Boolean({ description: "Copy PNG to macOS clipboard. Default true" })),
+      clipboard: Type.Optional(Type.Boolean({ description: "Copy PNG to clipboard. Defaults to true on macOS, false elsewhere." })),
       update_brain: Type.Optional(Type.Boolean({ description: "Append/update .brain/resources/shortlinks.svx. Default true" })),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
@@ -260,8 +265,8 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       try {
-        const result = await createShortlinkQr({ slug, url, push: true, clipboard: true }, process.cwd());
-        ctx.ui.notify(`Copied QR for ${result.shortUrl}`, "info");
+        const result = await createShortlinkQr({ slug, url, push: true }, process.cwd());
+        ctx.ui.notify(result.copiedToClipboard ? `Copied QR for ${result.shortUrl}` : `Wrote QR to ${result.png}`, "info");
       } catch (error: any) {
         ctx.ui.notify(`shortlink-qr failed: ${error.message ?? String(error)}`, "error");
       }
