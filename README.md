@@ -86,14 +86,16 @@ SESSION_RECALL_MCP_TOKEN="$(secrets lease session_recall_mcp_bearer_token --ttl 
   pi-session-recall-mcp-http
 ```
 
-After adding `session_recall_mcp_bearer_token` to agent-secrets, install the user LaunchAgent from a clean release:
+After adding `session_recall_mcp_bearer_token` to agent-secrets, explicitly install the user service from a clean release. On macOS this loads a LaunchAgent. On Linux it requires a running systemd user manager and enables the user unit only after the local health check passes. Checking out or installing the Pi package does not activate the service.
 
 ```bash
 session-reader/install-executor-memory-service.sh install /absolute/path/to/clean/pi-tools-release
 curl --fail --silent http://127.0.0.1:4792/healthz
 ```
 
-Register `http://127.0.0.1:4792/mcp` as a remote Streamable HTTP integration in Executor. Use Executor's credential handoff for the `Authorization: Bearer` value. Never put the token in a prompt, shell argv, source file, shared MCP config, or Executor integration metadata.
+On Linux, inspect the service with `systemctl --user status com.joel.session-recall-mcp.service` and its logs with `journalctl --user -u com.joel.session-recall-mcp.service`. On either platform, run the installer with `uninstall` to stop the service and remove its managed files.
+
+For a local Executor that needs this integration, register `http://127.0.0.1:4792/mcp` as a remote Streamable HTTP integration. Use Executor's credential handoff for the `Authorization: Bearer` value. Never put the token in a prompt, shell argv, source file, shared MCP config, or Executor integration metadata.
 
 ### Root-owned scope discovery release
 
