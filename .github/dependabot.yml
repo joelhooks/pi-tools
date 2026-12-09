@@ -1,7 +1,24 @@
 version: 2
 updates:
+  # One PR a week for all Actions bumps instead of one per action.
+  # From the routine GitHub sweep (gh-sweep), 2026-12-09.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+  # .agent_sources/ is a vendored snapshot; its upstream repo owns these deps.
+  # `ignore` also applies to security updates; `exclude-paths` does not
+  # (dependabot-core#14408). A limit of 0 keeps version updates off here.
+  - package-ecosystem: "npm"
+    directories:
+      - "/.agent_sources/**"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+    ignore:
+      - dependency-name: "*"
