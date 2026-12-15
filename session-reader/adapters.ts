@@ -21,6 +21,19 @@ const DISCOVERY_HARD_LIMIT = 50_000;
 const OPENCODE_MAX_MESSAGES_PER_SESSION = 2_000;
 const OPENCODE_MAX_PARTS_PER_SESSION = 5_000;
 const OPENCODE_MAX_DATA_BYTES = 8 * 1024;
+const OPENCODE_V2_MAX_TEXT_CHARS = 8 * 1024;
+const OPENCODE_V2_MAX_TOOL_INPUT_CHARS = 2 * 1024;
+const OPENCODE_V2_MAX_TOOL_OUTPUT_CHARS = 4 * 1024;
+
+/** Message shown when an OpenCode store has neither known table layout. */
+export const OPENCODE_UNSUPPORTED_SCHEMA = "unsupported OpenCode schema";
+
+/** Table layouts the OpenCode adapter knows how to read, newest first. */
+const OPENCODE_SCHEMAS = [
+  { version: "v2", tables: ["session_v2", "session_message", "session_part"] },
+  { version: "v1", tables: ["session", "message", "part"] },
+] as const;
+type OpenCodeSchemaVersion = (typeof OPENCODE_SCHEMAS)[number]["version"];
 
 /** Query bounds shared by every native session adapter. */
 export interface SessionQuery {
@@ -172,6 +185,37 @@ interface OpenCodePartRow {
   readonly data_length: number;
 }
 
+interface OpenCodeV2SessionRow extends OpenCodeSessionRow {
+  readonly title: string | null;
+}
+
+/** One v2 message with only the bounded fields the reader needs. */
+interface OpenCodeV2MessageRow {
+  readonly id: string;
+  readonly type: string;
+  readonly completed: number | null;
+  readonly text: string | null;
+  readonly text_length: number | null;
+  readonly content_text: string | null;
+  readonly content_text_length: number | null;
+}
+
+/** One v2 text or tool part with only the bounded fields the reader needs. */
+interface OpenCodeV2PartRow {
+  readonly message_id: string;
+  readonly ordinal: number;
+  readonly type: string;
+  readonly text: string | null;
+  readonly text_length: number | null;
+  readonly ignored: number | null;
+  readonly synthetic: number | null;
+  readonly tool_name: string | null;
+  readonly tool_input: string | null;
+  readonly tool_input_length: number | null;
+  readonly tool_output: string | null;
+  readonly tool_output_length: number | null;
+}
+
 const CURSOR_BLOB_EXPORTER = String.raw`
 import json
 import sqlite3
@@ -284,7 +328,60 @@ function openCodeSessionId(databasePath: string, locator: string): string | unde
   }
 }
 
-function withOpenCodeDatabase<A>(databasePath: string, run: (database: DatabaseSync) => A): A {
+/** Pick the OpenCode table layout from the tables actually present. */
+function detectOpenCodeSchema(database: DatabaseSync): OpenCodeSchemaVersion {
+  const rows = database
+    .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
+    .all() as unknown as readonly { readonly name: unknown }[];
+  const tables = new Set(rows.map((row) => String(row.name)));
+  const schema = OPENCODE_SCHEMAS.find((candidate) =>
+    candidate.tables.every((table) => tables.has(table)),
+  );
+  if (!schema) {
+    throw new Error(
+      `${OPENCODE_UNSUPPORTED_SCHEMA}: found neither session/message/part nor session_v2/session_message/session_part tables`,
+    );
+  }
+  return schema.version;
+}
+
+/**
+ * Turn a raw SQLite failure into a short, runtime-scoped reason.
+ *
+ * Callers see why the OpenCode store is unusable without a raw driver message
+ * standing in for a diagnosis.
+ */
+function openCodeFailure(cause: unknown): Error {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  if (message.startsWith(OPENCODE_UNSUPPORTED_SCHEMA) || message.startsWith("OpenCode ")) {
+    return cause instanceof Error ? cause : new Error(message);
+  }
+  const reason = /no such (table|column)/iu.test(message)
+    ? `${OPENCODE_UNSUPPORTED_SCHEMA} (${message})`
+    : /locked|busy/iu.test(message)
+      ? "OpenCode store is locked"
+      : /not a database|malformed|corrupt/iu.test(message)
+        ? "OpenCode store is corrupt or not SQLite"
+        : `OpenCode store could not be read (${message})`;
+  return new Error(reason, { cause });
+}
+
+function withOpenCodeDatabase<A>(
+  databasePath: string,
+  signal: AbortSignal,
+  run: (database: DatabaseSync, schema: OpenCodeSchemaVersion) => A,
+): A {
+  try {
+    return withOpenCodeSnapshot(databasePath, (database) =>
+      run(database, detectOpenCodeSchema(database)),
+    );
+  } catch (cause) {
+    if (signal.aborted) throw cause;
+    throw openCodeFailure(cause);
+  }
+}
+
+function withOpenCodeSnapshot<A>(databasePath: string, run: (database: DatabaseSync) => A): A {
   const databaseOptions: NonNullable<ConstructorParameters<typeof DatabaseSync>[1]> & {
     readonly timeout: number;
   } = {
@@ -328,6 +425,363 @@ function withOpenCodeDatabase<A>(databasePath: string, run: (database: DatabaseS
   }
 }
 
+const V1_SESSION_COLUMNS = "id, directory, time_created, time_updated";
+
+function validSessionRow(row: OpenCodeSessionRow): boolean {
+  return (
+    typeof row.id === "string" &&
+    typeof row.directory === "string" &&
+    Number.isSafeInteger(row.time_created) &&
+    Number.isSafeInteger(row.time_updated)
+  );
+}
+
+function listOpenCodeSessions(
+  database: DatabaseSync,
+  schema: OpenCodeSchemaVersion,
+  limit: number,
+): readonly OpenCodeSessionRow[] {
+  const table = schema === "v2" ? "session_v2" : "session";
+  return database
+    .prepare(
+      `SELECT ${V1_SESSION_COLUMNS}
+       FROM ${table}
+       ORDER BY time_updated DESC, id DESC
+       LIMIT ?`,
+    )
+    .all(Math.max(0, limit)) as unknown as readonly OpenCodeSessionRow[];
+}
+
+/** Read one session from the original session/message/part layout. */
+function readOpenCodeV1(
+  database: DatabaseSync,
+  sessionId: string,
+  path: string,
+  signal: AbortSignal,
+): Transcript {
+  const session = database
+    .prepare(
+      `SELECT ${V1_SESSION_COLUMNS}
+       FROM session
+       WHERE id = ?`,
+    )
+    .get(sessionId) as unknown as OpenCodeSessionRow | undefined;
+  if (!session) throw new Error("OpenCode session not found");
+  checkSignal(signal);
+  const messages = database
+    .prepare(
+      `SELECT id,
+              CASE
+                WHEN length(CAST(data AS BLOB)) <= ? THEN data
+                ELSE NULL
+              END AS data,
+              length(CAST(data AS BLOB)) AS data_length,
+              time_created,
+              time_updated
+       FROM message
+       WHERE session_id = ?
+       ORDER BY time_created, id
+       LIMIT ?`,
+    )
+    .all(
+      OPENCODE_MAX_DATA_BYTES + 1,
+      sessionId,
+      OPENCODE_MAX_MESSAGES_PER_SESSION + 1,
+    ) as unknown as readonly OpenCodeMessageRow[];
+  checkSignal(signal);
+  const parts = database
+    .prepare(
+      `SELECT id,
+              message_id,
+              CASE
+                WHEN length(CAST(data AS BLOB)) <= ? THEN data
+                ELSE NULL
+              END AS data,
+              length(CAST(data AS BLOB)) AS data_length
+       FROM part
+       WHERE session_id = ?
+       ORDER BY time_created, id
+       LIMIT ?`,
+    )
+    .all(
+      OPENCODE_MAX_DATA_BYTES + 1,
+      sessionId,
+      OPENCODE_MAX_PARTS_PER_SESSION + 1,
+    ) as unknown as readonly OpenCodePartRow[];
+  if (
+    messages.length > OPENCODE_MAX_MESSAGES_PER_SESSION ||
+    parts.length > OPENCODE_MAX_PARTS_PER_SESSION ||
+    messages.some(
+      (message) =>
+        !Number.isSafeInteger(message.data_length) ||
+        message.data_length < 0 ||
+        message.data === null ||
+        message.data_length > OPENCODE_MAX_DATA_BYTES,
+    ) ||
+    parts.some(
+      (part) =>
+        !Number.isSafeInteger(part.data_length) ||
+        part.data_length < 0 ||
+        part.data === null ||
+        part.data_length > OPENCODE_MAX_DATA_BYTES,
+    )
+  ) {
+    throw new Error("OpenCode session exceeds bounded reader limits");
+  }
+  const partsByMessage = new Map<string, OpenCodePartRow[]>();
+  for (const [index, part] of parts.entries()) {
+    if (index % 128 === 0) checkSignal(signal);
+    const current = partsByMessage.get(part.message_id) ?? [];
+    current.push(part);
+    partsByMessage.set(part.message_id, current);
+  }
+  const entries: TranscriptEntry[] = [];
+  let redacted = false;
+  for (const [index, message] of messages.entries()) {
+    if (index % 128 === 0) checkSignal(signal);
+    if (message.data === null) throw new Error("OpenCode message exceeds bounded reader limits");
+    const data = decodeJson(OpenCodeMessageDataSchema, message.data);
+    if (!data || (data.role === "assistant" && data.summary === true)) continue;
+    if (
+      data.role === "assistant" &&
+      (!Number.isSafeInteger(data.time?.completed) || Number(data.time?.completed) < 0)
+    ) {
+      continue;
+    }
+    const visible = (partsByMessage.get(message.id) ?? []).flatMap((part) => {
+      if (part.data === null) throw new Error("OpenCode part exceeds bounded reader limits");
+      const decoded = decodeJson(OpenCodePartDataSchema, part.data);
+      if (
+        !decoded ||
+        decoded.type !== "text" ||
+        decoded.ignored === true ||
+        decoded.synthetic === true ||
+        !decoded.text?.trim()
+      ) {
+        return [];
+      }
+      return [decoded.text];
+    });
+    if (visible.length === 0) continue;
+    const protectedText = redactSecrets(visible.join("\n"));
+    redacted ||= protectedText.redacted;
+    entries.push({
+      line: entries.length + 1,
+      raw: { messageId: message.id },
+      text: protectedText.text,
+      role: data.role,
+      kind: "message",
+    });
+  }
+  return {
+    sessionId: session.id,
+    startedAt: new Date(session.time_created).toISOString(),
+    cwdKey: session.directory,
+    path,
+    entries,
+    redacted,
+  };
+}
+
+function exceeds(length: number | null, limit: number): boolean {
+  return typeof length === "number" && length > limit;
+}
+
+/**
+ * Read one session from the session_v2/session_message/session_part layout.
+ *
+ * SQLite extracts only the fields the transcript needs, each capped, so large
+ * tool output and encrypted reasoning blobs never cross into JavaScript. A
+ * session past the row caps comes back truncated rather than refused.
+ */
+function readOpenCodeV2(
+  database: DatabaseSync,
+  sessionId: string,
+  path: string,
+  signal: AbortSignal,
+): Transcript {
+  const session = database
+    .prepare(
+      `SELECT id, title, directory, time_created, time_updated
+       FROM session_v2
+       WHERE id = ?`,
+    )
+    .get(sessionId) as unknown as OpenCodeV2SessionRow | undefined;
+  if (!session) throw new Error("OpenCode session not found");
+  checkSignal(signal);
+  const messages = database
+    .prepare(
+      `WITH m AS (
+         SELECT id, type, seq, CASE WHEN json_valid(data) THEN data END AS doc
+         FROM session_message
+         WHERE session_id = ?
+         ORDER BY seq, id
+         LIMIT ?
+       )
+       SELECT id,
+              type,
+              json_extract(doc, '$.time.completed') AS completed,
+              substr(json_extract(doc, '$.text'), 1, ?) AS text,
+              length(json_extract(doc, '$.text')) AS text_length,
+              (SELECT substr(group_concat(json_extract(c.value, '$.text'), char(10)), 1, ?)
+                 FROM json_each(doc, '$.content') AS c
+                 WHERE json_extract(c.value, '$.type') = 'text') AS content_text,
+              (SELECT length(group_concat(json_extract(c.value, '$.text'), char(10)))
+                 FROM json_each(doc, '$.content') AS c
+                 WHERE json_extract(c.value, '$.type') = 'text') AS content_text_length
+       FROM m
+       ORDER BY seq, id`,
+    )
+    .all(
+      sessionId,
+      OPENCODE_MAX_MESSAGES_PER_SESSION + 1,
+      OPENCODE_V2_MAX_TEXT_CHARS,
+      OPENCODE_V2_MAX_TEXT_CHARS,
+    ) as unknown as readonly OpenCodeV2MessageRow[];
+  checkSignal(signal);
+  const parts = database
+    .prepare(
+      `WITH p AS (
+         SELECT part.message_id,
+                part.ordinal,
+                part.type,
+                message.seq,
+                CASE WHEN json_valid(part.data) THEN part.data END AS doc
+         FROM session_part AS part
+         JOIN session_message AS message ON message.id = part.message_id
+         WHERE part.session_id = ? AND part.type IN ('text', 'tool')
+         ORDER BY message.seq, part.ordinal
+         LIMIT ?
+       )
+       SELECT message_id,
+              ordinal,
+              type,
+              substr(json_extract(doc, '$.text'), 1, ?) AS text,
+              length(json_extract(doc, '$.text')) AS text_length,
+              json_extract(doc, '$.ignored') AS ignored,
+              json_extract(doc, '$.synthetic') AS synthetic,
+              substr(json_extract(doc, '$.name'), 1, 200) AS tool_name,
+              substr(json_extract(doc, '$.state.input'), 1, ?) AS tool_input,
+              length(json_extract(doc, '$.state.input')) AS tool_input_length,
+              (SELECT substr(group_concat(json_extract(c.value, '$.text'), char(10)), 1, ?)
+                 FROM json_each(doc, '$.state.content') AS c
+                 WHERE json_extract(c.value, '$.type') = 'text') AS tool_output,
+              (SELECT length(group_concat(json_extract(c.value, '$.text'), char(10)))
+                 FROM json_each(doc, '$.state.content') AS c
+                 WHERE json_extract(c.value, '$.type') = 'text') AS tool_output_length
+       FROM p
+       ORDER BY seq, ordinal`,
+    )
+    .all(
+      sessionId,
+      OPENCODE_MAX_PARTS_PER_SESSION + 1,
+      OPENCODE_V2_MAX_TEXT_CHARS,
+      OPENCODE_V2_MAX_TOOL_INPUT_CHARS,
+      OPENCODE_V2_MAX_TOOL_OUTPUT_CHARS,
+    ) as unknown as readonly OpenCodeV2PartRow[];
+  checkSignal(signal);
+
+  const truncatedRows =
+    messages.length > OPENCODE_MAX_MESSAGES_PER_SESSION ||
+    parts.length > OPENCODE_MAX_PARTS_PER_SESSION;
+  const partsByMessage = new Map<string, OpenCodeV2PartRow[]>();
+  for (const [index, part] of parts.slice(0, OPENCODE_MAX_PARTS_PER_SESSION).entries()) {
+    if (index % 128 === 0) checkSignal(signal);
+    const current = partsByMessage.get(part.message_id) ?? [];
+    current.push(part);
+    partsByMessage.set(part.message_id, current);
+  }
+
+  const entries: TranscriptEntry[] = [];
+  let redacted = false;
+  const push = (
+    text: string,
+    fields: { readonly role: string; readonly kind: string; readonly truncated: boolean; readonly raw: unknown },
+  ) => {
+    const protectedText = redactSecrets(text);
+    redacted ||= protectedText.redacted;
+    entries.push({
+      line: entries.length + 1,
+      raw: fields.raw,
+      text: protectedText.text,
+      role: fields.role,
+      kind: fields.kind,
+      ...(fields.truncated ? { truncated: true } : {}),
+    });
+  };
+
+  for (const [index, message] of messages.slice(0, OPENCODE_MAX_MESSAGES_PER_SESSION).entries()) {
+    if (index % 128 === 0) checkSignal(signal);
+    if (message.type === "user") {
+      if (message.text?.trim()) {
+        push(message.text, {
+          role: "user",
+          kind: "message",
+          truncated: exceeds(message.text_length, OPENCODE_V2_MAX_TEXT_CHARS),
+          raw: { messageId: message.id },
+        });
+      }
+      continue;
+    }
+    // Idle markers and synthetic notes are runtime bookkeeping, not conversation.
+    if (message.type !== "assistant") continue;
+    if (!Number.isSafeInteger(message.completed) || Number(message.completed) < 0) continue;
+    if (message.content_text?.trim()) {
+      push(message.content_text, {
+        role: "assistant",
+        kind: "message",
+        truncated: exceeds(message.content_text_length, OPENCODE_V2_MAX_TEXT_CHARS),
+        raw: { messageId: message.id },
+      });
+    }
+    const ordered = [...(partsByMessage.get(message.id) ?? [])].sort(
+      (left, right) => left.ordinal - right.ordinal,
+    );
+    for (const part of ordered) {
+      const raw = { messageId: message.id, ordinal: part.ordinal };
+      if (part.type === "text") {
+        if (part.ignored === 1 || part.synthetic === 1 || !part.text?.trim()) continue;
+        push(part.text, {
+          role: "assistant",
+          kind: "message",
+          truncated: exceeds(part.text_length, OPENCODE_V2_MAX_TEXT_CHARS),
+          raw,
+        });
+      } else if (part.type === "tool") {
+        const name = part.tool_name?.trim() || "tool";
+        const lines = [`${name} ${part.tool_input ?? ""}`.trimEnd()];
+        if (part.tool_output?.trim()) lines.push(part.tool_output);
+        push(lines.join("\n"), {
+          role: "tool",
+          kind: "tool",
+          truncated:
+            exceeds(part.tool_input_length, OPENCODE_V2_MAX_TOOL_INPUT_CHARS) ||
+            exceeds(part.tool_output_length, OPENCODE_V2_MAX_TOOL_OUTPUT_CHARS),
+          raw,
+        });
+      }
+    }
+  }
+
+  return {
+    sessionId: session.id,
+    ...(typeof session.title === "string" && session.title.trim()
+      ? { title: redactSecrets(session.title).text }
+      : {}),
+    startedAt: new Date(session.time_created).toISOString(),
+    cwdKey: session.directory,
+    path,
+    entries,
+    redacted,
+    ...(truncatedRows
+      ? {
+          truncated: true,
+          truncationReason: `OpenCode session exceeds ${OPENCODE_MAX_MESSAGES_PER_SESSION} messages or ${OPENCODE_MAX_PARTS_PER_SESSION} parts; showing the first rows`,
+        }
+      : {}),
+  };
+}
+
 function openCodeAdapter(databasePath: string): SessionAdapter {
   const runtime = "opencode" as const;
   return {
@@ -336,28 +790,12 @@ function openCodeAdapter(databasePath: string): SessionAdapter {
     discover: async function* (query) {
       checkSignal(query.signal);
       if (!(await pathIsFile(databasePath))) return;
-      const rows = withOpenCodeDatabase(
-        databasePath,
-        (database) =>
-          database
-            .prepare(
-              `SELECT id, directory, time_created, time_updated
-             FROM session
-             ORDER BY time_updated DESC, id DESC
-             LIMIT ?`,
-            )
-            .all(Math.max(0, query.maxFiles)) as unknown as readonly OpenCodeSessionRow[],
+      const rows = withOpenCodeDatabase(databasePath, query.signal, (database, schema) =>
+        listOpenCodeSessions(database, schema, query.maxFiles),
       );
       for (const row of rows) {
         checkSignal(query.signal);
-        if (
-          typeof row.id !== "string" ||
-          typeof row.directory !== "string" ||
-          !Number.isSafeInteger(row.time_created) ||
-          !Number.isSafeInteger(row.time_updated)
-        ) {
-          continue;
-        }
+        if (!validSessionRow(row)) continue;
         yield {
           agent: runtime,
           path: openCodeLocator(databasePath, row.id),
@@ -371,131 +809,12 @@ function openCodeAdapter(databasePath: string): SessionAdapter {
       checkSignal(signal);
       const sessionId = openCodeSessionId(databasePath, locator.path);
       if (!sessionId) throw new Error("Invalid OpenCode session locator");
-      const transcript = withOpenCodeDatabase(databasePath, (database) => {
-        const session = database
-          .prepare(
-            `SELECT id, directory, time_created, time_updated
-             FROM session
-             WHERE id = ?`,
-          )
-          .get(sessionId) as unknown as OpenCodeSessionRow | undefined;
-        if (!session) throw new Error("OpenCode session not found");
-        checkSignal(signal);
-        const messages = database
-          .prepare(
-            `SELECT id,
-                    CASE
-                      WHEN length(CAST(data AS BLOB)) <= ? THEN data
-                      ELSE NULL
-                    END AS data,
-                    length(CAST(data AS BLOB)) AS data_length,
-                    time_created,
-                    time_updated
-             FROM message
-             WHERE session_id = ?
-             ORDER BY time_created, id
-             LIMIT ?`,
-          )
-          .all(
-            OPENCODE_MAX_DATA_BYTES + 1,
-            sessionId,
-            OPENCODE_MAX_MESSAGES_PER_SESSION + 1,
-          ) as unknown as readonly OpenCodeMessageRow[];
-        checkSignal(signal);
-        const parts = database
-          .prepare(
-            `SELECT id,
-                    message_id,
-                    CASE
-                      WHEN length(CAST(data AS BLOB)) <= ? THEN data
-                      ELSE NULL
-                    END AS data,
-                    length(CAST(data AS BLOB)) AS data_length
-             FROM part
-             WHERE session_id = ?
-             ORDER BY time_created, id
-             LIMIT ?`,
-          )
-          .all(
-            OPENCODE_MAX_DATA_BYTES + 1,
-            sessionId,
-            OPENCODE_MAX_PARTS_PER_SESSION + 1,
-          ) as unknown as readonly OpenCodePartRow[];
-        if (
-          messages.length > OPENCODE_MAX_MESSAGES_PER_SESSION ||
-          parts.length > OPENCODE_MAX_PARTS_PER_SESSION ||
-          messages.some(
-            (message) =>
-              !Number.isSafeInteger(message.data_length) ||
-              message.data_length < 0 ||
-              message.data === null ||
-              message.data_length > OPENCODE_MAX_DATA_BYTES,
-          ) ||
-          parts.some(
-            (part) =>
-              !Number.isSafeInteger(part.data_length) ||
-              part.data_length < 0 ||
-              part.data === null ||
-              part.data_length > OPENCODE_MAX_DATA_BYTES,
-          )
-        ) {
-          throw new Error("OpenCode session exceeds bounded reader limits");
-        }
-        const partsByMessage = new Map<string, OpenCodePartRow[]>();
-        for (const [index, part] of parts.entries()) {
-          if (index % 128 === 0) checkSignal(signal);
-          const current = partsByMessage.get(part.message_id) ?? [];
-          current.push(part);
-          partsByMessage.set(part.message_id, current);
-        }
-        const entries: TranscriptEntry[] = [];
-        let redacted = false;
-        for (const [index, message] of messages.entries()) {
-          if (index % 128 === 0) checkSignal(signal);
-          if (message.data === null)
-            throw new Error("OpenCode message exceeds bounded reader limits");
-          const data = decodeJson(OpenCodeMessageDataSchema, message.data);
-          if (!data || (data.role === "assistant" && data.summary === true)) continue;
-          if (
-            data.role === "assistant" &&
-            (!Number.isSafeInteger(data.time?.completed) || Number(data.time?.completed) < 0)
-          ) {
-            continue;
-          }
-          const visible = (partsByMessage.get(message.id) ?? []).flatMap((part) => {
-            if (part.data === null) throw new Error("OpenCode part exceeds bounded reader limits");
-            const decoded = decodeJson(OpenCodePartDataSchema, part.data);
-            if (
-              !decoded ||
-              decoded.type !== "text" ||
-              decoded.ignored === true ||
-              decoded.synthetic === true ||
-              !decoded.text?.trim()
-            ) {
-              return [];
-            }
-            return [decoded.text];
-          });
-          if (visible.length === 0) continue;
-          const protectedText = redactSecrets(visible.join("\n"));
-          redacted ||= protectedText.redacted;
-          entries.push({
-            line: entries.length + 1,
-            raw: { messageId: message.id },
-            text: protectedText.text,
-            role: data.role,
-            kind: "message",
-          });
-        }
-        return {
-          sessionId: session.id,
-          startedAt: new Date(session.time_created).toISOString(),
-          cwdKey: session.directory,
-          path: locator.path,
-          entries,
-          redacted,
-        } satisfies Transcript;
-      });
+      if (!(await pathIsFile(databasePath))) throw new Error("OpenCode store is not present");
+      const transcript = withOpenCodeDatabase(databasePath, signal, (database, schema) =>
+        schema === "v2"
+          ? readOpenCodeV2(database, sessionId, locator.path, signal)
+          : readOpenCodeV1(database, sessionId, locator.path, signal),
+      );
       checkSignal(signal);
       return transcript;
     },
@@ -510,21 +829,23 @@ function openCodeAdapter(databasePath: string): SessionAdapter {
         };
       }
       try {
-        withOpenCodeDatabase(databasePath, (database) => {
-          database.prepare("SELECT id FROM session ORDER BY time_updated DESC LIMIT 1").get();
+        const schema = withOpenCodeDatabase(databasePath, signal, (database, version) => {
+          listOpenCodeSessions(database, version, 1);
+          return version;
         });
         return {
           runtime,
           root: databasePath,
           status: "healthy",
-          detail: "read-only SQLite store is readable",
+          detail: `read-only SQLite store is readable (OpenCode schema ${schema})`,
         };
-      } catch {
+      } catch (cause) {
+        if (signal.aborted) throw cause;
         return {
           runtime,
           root: databasePath,
           status: "degraded",
-          detail: "read-only SQLite store could not be queried",
+          detail: cause instanceof Error ? cause.message : String(cause),
         };
       }
     },

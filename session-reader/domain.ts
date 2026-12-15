@@ -34,6 +34,7 @@ const OptionalString = Schema.optional(Schema.String);
 
 export const SessionMetaSchema = Schema.Struct({
   sessionId: OptionalString,
+  title: OptionalString,
   startedAt: OptionalString,
   cwdKey: OptionalString,
 });
@@ -117,6 +118,13 @@ export const LocalSessionHitSchema = Schema.Struct({
   truncated: Schema.optional(Schema.Boolean),
 });
 export interface LocalSessionHit extends Schema.Schema.Type<typeof LocalSessionHitSchema> {}
+
+/** A runtime that a search or lookup skipped because its store failed. */
+export const SkippedRuntimeSchema = Schema.Struct({
+  runtime: SessionAgentSchema,
+  reason: Schema.String,
+});
+export interface SkippedRuntime extends Schema.Schema.Type<typeof SkippedRuntimeSchema> {}
 
 export const SessionFileSchema = Schema.Struct({
   agent: SessionAgentSchema,
