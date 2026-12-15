@@ -241,7 +241,14 @@ export function renderFlowingRecall(result: ComposedRecallResultBoundary): strin
 
 /** One note line per runtime a search or chunks call skipped. */
 export function renderSkipped(skipped: readonly SkippedRuntime[]): readonly string[] {
-  return skipped.map((entry) => `- Skipped ${entry.runtime}: ${entry.reason}`);
+  return skipped.map((entry) => {
+    if (entry.unreadable === undefined) return `- Skipped ${entry.runtime}: ${entry.reason}`;
+    const sessions = entry.unreadable === 1 ? "session" : "sessions";
+    const scope = entry.scanned === undefined
+      ? `${entry.unreadable} matched ${sessions} unreadable for chunks`
+      : `${entry.unreadable} of ${entry.scanned} scanned sessions unreadable`;
+    return `- Skipped ${entry.runtime}: ${scope} (${entry.reason})`;
+  });
 }
 
 export function renderLocalHits(hits: readonly LocalSessionHit[]): string {

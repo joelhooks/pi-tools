@@ -281,6 +281,7 @@ async function scanSessionFile(
       return await scanJsonlSessionFile(file, query, terms, signal, onTruncated);
     } catch (cause) {
       if (signal.aborted) throw cause;
+      onReadFailure?.(cause);
       return undefined;
     }
   }
@@ -505,10 +506,10 @@ export function makeSessionStore(registry: readonly SessionAdapter[]): Interface
         const terms = queryTerms(input.query);
         const hits: LocalSessionHit[] = [];
         let truncatedFiles = 0;
-        // A runtime whose every read failed is a runtime failure; keep the first
-        // reason so the caller can say what was skipped.
-        const readFailures = new Map<SessionAgent, unknown>();
-        const readSuccesses = new Set<SessionAgent>();
+        // Count reads per runtime so partial failures stay visible as
+        // "N of M scanned sessions unreadable", with the first reason.
+        const scanned = new Map<SessionAgent, number>();
+        const unreadable = new Map<SessionAgent, { count: number; readonly cause: unknown }>();
 
         for (let offset = 0; offset < listed.files.length; offset += 8) {
           if (signal.aborted) throw signal.reason ?? new DOMException("Operation aborted", "AbortError");
@@ -519,24 +520,28 @@ export function makeSessionStore(registry: readonly SessionAdapter[]): Interface
           }));
           for (const group of searchFileBatches(sized)) {
             const batch = await Promise.all(group.map(async (file) => {
-              let failed = false;
-              const hit = await scanSessionFile(
+              scanned.set(file.agent, (scanned.get(file.agent) ?? 0) + 1);
+              return scanSessionFile(
                 registry, file, input.query, terms, signal,
                 () => { truncatedFiles += 1; },
                 (cause) => {
-                  failed = true;
-                  if (!readFailures.has(file.agent)) readFailures.set(file.agent, cause);
+                  const current = unreadable.get(file.agent);
+                  if (current) current.count += 1;
+                  else unreadable.set(file.agent, { count: 1, cause });
                 },
               );
-              if (!failed) readSuccesses.add(file.agent);
-              return hit;
             }));
             hits.push(...batch.filter((hit): hit is LocalSessionHit => hit !== undefined));
           }
           if (hits.length >= input.limit) break;
         }
-        for (const [runtime, cause] of readFailures) {
-          if (!readSuccesses.has(runtime)) skipRuntime(skipped, runtime, cause);
+        for (const [runtime, failure] of unreadable) {
+          skipped.push({
+            runtime,
+            reason: failureReason(failure.cause),
+            unreadable: failure.count,
+            scanned: scanned.get(runtime) ?? failure.count,
+          });
         }
 
         return {

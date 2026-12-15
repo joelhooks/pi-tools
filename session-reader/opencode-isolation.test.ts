@@ -171,6 +171,39 @@ function v2Database(path: string): void {
   database.close();
 }
 
+/** Add one more v2 session whose single user message carries `text`. */
+function addV2Session(path: string, id: string, title: string, text: string, updated: number): void {
+  const database = new DatabaseSync(path);
+  database
+    .prepare("INSERT INTO session_v2 VALUES (?, ?, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?)")
+    .run(id, "prj_fixture", id, "/work/v2", title, "1", NOW, updated);
+  database
+    .prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .run(`msg_${id}`, id, "user", 1, NOW, NOW, JSON.stringify({ time: { created: NOW }, text }));
+  database.close();
+}
+
+/** Wrap the OpenCode adapter so chosen reads fail, keeping the real store. */
+function failOpenCodeReads(
+  registry: Registry,
+  shouldFail: (path: string, readNumber: number) => boolean,
+): Registry {
+  const reads = new Map<string, number>();
+  return registry.map((adapter) =>
+    adapter.runtime !== "opencode"
+      ? adapter
+      : {
+          ...adapter,
+          read: async (locator, signal) => {
+            const readNumber = (reads.get(locator.path) ?? 0) + 1;
+            reads.set(locator.path, readNumber);
+            if (shouldFail(locator.path, readNumber)) throw new Error("synthetic read failure");
+            return adapter.read(locator, signal);
+          },
+        },
+  );
+}
+
 /** A WAL SQLite file with neither known OpenCode layout. */
 function unknownDatabase(path: string): void {
   const database = walDatabase(path);
@@ -336,7 +369,149 @@ describe("OpenCode schema v2", () => {
   });
 });
 
+describe("OpenCode schema edge cases", () => {
+  test("v2 tables missing a column degrade health and give the clean schema error", async () => {
+    const { registry } = await registryFor((path) => {
+      v2Database(path);
+      const database = new DatabaseSync(path);
+      database.exec("ALTER TABLE session_message DROP COLUMN seq");
+      database.close();
+    });
+
+    const health = await Effect.runPromise(makeSessionStore(registry).adapterHealth);
+    const openCode = health.find((entry) => entry.runtime === "opencode");
+    assert.equal(openCode?.status, "degraded");
+    assert.equal(openCode?.detail, "unsupported OpenCode schema: column seq is missing");
+
+    for (const operation of [inspect(OPENCODE_SESSION_ID, "x"), extract(OPENCODE_SESSION_ID, "x")]) {
+      const failed = await run(registry, operation);
+      assert.ok(Result.isFailure(failed));
+      assert.match(failed.failure.message, /unsupported OpenCode schema: column seq is missing/u);
+      assert.doesNotMatch(failed.failure.message, /no such column/u);
+    }
+
+    const found = await succeed(registry, search("marmalade"));
+    assert.deepEqual(hitAgents(found), ["pi"]);
+    assert.match(
+      found.text,
+      /Skipped opencode: 1 of 1 scanned sessions unreadable \(unsupported OpenCode schema: column seq is missing\)/u,
+    );
+    const piInspect = await succeed(registry, inspect(PI_SESSION_ID, "marmalade"));
+    assert.match(piInspect.text, /pi side mentions marmalade evidence/u);
+  });
+
+  test("content arrays mixing strings and objects keep the text and never throw", async () => {
+    const { registry } = await registryFor((path) => {
+      v2Database(path);
+      const database = new DatabaseSync(path);
+      database.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+        "msg_i_mixed", OPENCODE_SESSION_ID, "assistant", 9, NOW, NOW,
+        JSON.stringify({
+          time: { created: NOW, completed: NOW + 1 },
+          content: ["plain mixed string", { type: "text", text: "object mixed text" }, 42, { type: "image" }, { type: "text", text: 7 }, null],
+        }),
+      );
+      database.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, NULL, ?, ?, ?)").run(
+        "msg_i_mixed", OPENCODE_SESSION_ID, 0, "tool", NOW, NOW,
+        JSON.stringify({
+          type: "tool",
+          name: "read",
+          state: { status: "completed", input: { path: "a" }, content: ["string output", { type: "text", text: "object output" }, ["nested"]] },
+        }),
+      );
+      // An object where an array belongs is skipped, not iterated by key.
+      database.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+        "msg_j_object_content", OPENCODE_SESSION_ID, "assistant", 10, NOW, NOW,
+        JSON.stringify({ time: { created: NOW, completed: NOW + 1 }, content: { type: "text", text: "not an array" } }),
+      );
+      database.close();
+    });
+    const adapter = registry.find((candidate) => candidate.runtime === "opencode");
+    assert.ok(adapter);
+    const transcript = await adapter.read(
+      { agent: "opencode", path: `${adapter.root}#session=${OPENCODE_SESSION_ID}`, mtimeMs: 0, mtime: "" },
+      new AbortController().signal,
+    );
+    const texts = transcript.entries.map((entry) => entry.text);
+    assert.ok(texts.includes("plain mixed string\nobject mixed text"));
+    assert.ok(texts.includes('read {"path":"a"}\nstring output\nobject output'));
+    assert.equal(JSON.stringify(transcript).includes("not an array"), false);
+    assert.equal(texts.length, 7);
+  });
+
+  test("a store with both layouts reads v2", async () => {
+    const { registry } = await registryFor((path) => {
+      v1Database(path);
+      v2Database(`${path}.v2`);
+      const database = new DatabaseSync(path);
+      database.exec(`ATTACH DATABASE '${path}.v2' AS v2`);
+      for (const table of ["session_v2", "session_message", "session_part"]) {
+        database.exec(`CREATE TABLE ${table} AS SELECT * FROM v2.${table}`);
+      }
+      database.exec("DETACH DATABASE v2");
+      database.close();
+    });
+    const adapter = registry.find((candidate) => candidate.runtime === "opencode");
+    assert.ok(adapter);
+    const signal = new AbortController().signal;
+    const located = [];
+    for await (const locator of adapter.discover({ maxFiles: 5, signal })) located.push(locator);
+    assert.deepEqual(
+      located.map((locator) => decodeURIComponent(locator.path.split("#session=")[1] ?? "")),
+      [OPENCODE_SESSION_ID],
+    );
+    assert.match((await adapter.health(signal)).detail, /schema v2/u);
+    const inspected = await succeed(registry, inspect(OPENCODE_SESSION_ID, "inline assistant"));
+    assert.match(inspected.text, /inline assistant content marmalade/u);
+  });
+});
+
 describe("per-runtime isolation", () => {
+  test("search reports partial skips even when other reads in that runtime succeed", async () => {
+    const built = await registryFor((path) => {
+      v2Database(path);
+      addV2Session(path, "ses_fixture_v2_beta", "Beta", "beta marmalade note", NOW + 50);
+    });
+    const registry = failOpenCodeReads(built.registry, (path) => path.endsWith("ses_fixture_v2_beta"));
+
+    const found = await succeed(registry, search("marmalade"));
+    assert.deepEqual(hitAgents(found), ["opencode", "pi"]);
+    assert.match(
+      found.text,
+      /Skipped opencode: 1 of 2 scanned sessions unreadable \(synthetic read failure\)/u,
+    );
+    const skipped = (found.details as { readonly skipped: readonly unknown[] }).skipped;
+    assert.deepEqual(skipped, [
+      { runtime: "opencode", reason: "synthetic read failure", unreadable: 1, scanned: 2 },
+    ]);
+
+    const chunked = await succeed(registry, chunks("marmalade"));
+    assert.match(chunked.text, /Skipped opencode: 1 of 2 scanned sessions unreadable/u);
+  });
+
+  test("chunks back-fill a hit whose second read fails", async () => {
+    const built = await registryFor((path) => {
+      v2Database(path);
+      // The title match ranks this session first, so it is the hit that fails.
+      addV2Session(path, "ses_fixture_v2_gamma", "marmalade gamma", "gamma marmalade note", NOW + 50);
+    });
+    // Rank against the plain registry so the wrapped one starts at read one.
+    const found = await succeed(built.registry, search("marmalade"));
+    const firstHit = (found.details as { readonly localHits: readonly { readonly sessionId?: string }[] }).localHits[0];
+    assert.equal(firstHit?.sessionId, "ses_fixture_v2_gamma");
+
+    const registry = failOpenCodeReads(
+      built.registry,
+      (path, readNumber) => path.endsWith("ses_fixture_v2_gamma") && readNumber > 1,
+    );
+
+    const chunked = await succeed(registry, { ...chunks("marmalade"), limit: 2 } as SessionOperation);
+    const shown = (chunked.details as { readonly chunks: readonly { readonly sessionId?: string }[] }).chunks;
+    assert.equal(shown.length, 2);
+    assert.equal(shown.some((chunk) => chunk.sessionId === "ses_fixture_v2_gamma"), false);
+    assert.match(chunked.text, /Skipped opencode: 1 matched session unreadable for chunks \(.*synthetic read failure\)/u);
+  });
+
   test("a store with neither schema degrades OpenCode only", async () => {
     const { registry, openCodeDatabase } = await registryFor(unknownDatabase);
 

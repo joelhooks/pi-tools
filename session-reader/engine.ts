@@ -420,40 +420,51 @@ const runExpand = Effect.fn("SessionEngine.expand")(function* (input: ExpandInpu
   } satisfies ToolPayload;
 });
 
+/** Minimum spare hits fetched so chunks can back-fill unreadable sessions. */
+const CHUNK_BACKFILL_MIN = 5;
+
 const runLocalChunks = Effect.fn("SessionEngine.localChunks")(function* (input: ChunksInput) {
   const store = yield* SessionStore;
   const { hits: rawHits, truncatedFiles, skipped: searchSkipped } = yield* store.searchLocal({
     query: input.query,
     agent: "all",
-    limit: input.limit + 1,
+    // Extra hits back-fill chunks whose session fails its second read.
+    limit: input.limit + 1 + Math.max(input.limit, CHUNK_BACKFILL_MIN),
     maxFiles: input.maxFiles,
   });
   const excluded = input.excludeCurrent
     ? rawHits.filter((hit) => currentHit(hit, input)).length
     : 0;
-  const hits = rawHits
-    .filter((hit) => !input.excludeCurrent || !currentHit(hit, input))
-    .slice(0, input.limit);
+  const candidates = rawHits.filter((hit) => !input.excludeCurrent || !currentHit(hit, input));
   const chunks: Array<{
     readonly hit: LocalSessionHit;
     readonly inspect: ReturnType<typeof inspectTranscript>;
   }> = [];
 
-  const skipped = [...searchSkipped];
-  for (const hit of hits) {
-    // One unreadable session drops its own chunk, not the whole response.
+  // A session that fails its second read drops only its own chunk; the next
+  // hit takes its place until the requested count is met or hits run out.
+  const chunkFailures = new Map<LocalSessionHit["agent"], { count: number; readonly reason: string }>();
+  for (const hit of candidates) {
+    if (chunks.length >= input.limit) break;
     const inspected = yield* Effect.result(store.inspect(
       hit.path, escapeRegex(input.query), input.contextBefore, input.contextAfter,
     ));
     if (Result.isSuccess(inspected)) {
       chunks.push({ hit, inspect: inspected.success });
-    } else {
-      skipped.push({
-        runtime: hit.agent,
-        reason: `session ${hit.sessionId ?? "unknown"} could not be read: ${inspected.failure.message}`,
-      });
+      continue;
     }
+    const current = chunkFailures.get(hit.agent);
+    if (current) current.count += 1;
+    else chunkFailures.set(hit.agent, { count: 1, reason: inspected.failure.message });
   }
+  const skipped = [
+    ...searchSkipped,
+    ...[...chunkFailures].map(([runtime, failure]) => ({
+      runtime,
+      reason: failure.reason,
+      unreadable: failure.count,
+    })),
+  ];
 
   const lines = [
     "# Session chunks",

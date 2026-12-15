@@ -119,10 +119,17 @@ export const LocalSessionHitSchema = Schema.Struct({
 });
 export interface LocalSessionHit extends Schema.Schema.Type<typeof LocalSessionHitSchema> {}
 
-/** A runtime that a search or lookup skipped because its store failed. */
+/**
+ * A runtime a search, chunks call or lookup skipped in whole or in part.
+ *
+ * Without counts, the whole store failed. With `unreadable`, that many of its
+ * sessions failed to read; `scanned` is how many reads were attempted.
+ */
 export const SkippedRuntimeSchema = Schema.Struct({
   runtime: SessionAgentSchema,
   reason: Schema.String,
+  unreadable: Schema.optional(Schema.Number),
+  scanned: Schema.optional(Schema.Number),
 });
 export interface SkippedRuntime extends Schema.Schema.Type<typeof SkippedRuntimeSchema> {}
 

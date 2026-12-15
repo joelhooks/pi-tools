@@ -35,6 +35,43 @@ const OPENCODE_SCHEMAS = [
 ] as const;
 type OpenCodeSchemaVersion = (typeof OPENCODE_SCHEMAS)[number]["version"];
 
+/**
+ * Column probes per layout: every column the read paths select, so a store
+ * with the right table names but missing columns reports degraded.
+ */
+const OPENCODE_SCHEMA_PROBES: Readonly<Record<OpenCodeSchemaVersion, readonly string[]>> = {
+  v2: [
+    "SELECT id, title, directory, time_created, time_updated FROM session_v2 LIMIT 1",
+    "SELECT id, session_id, seq, type, data FROM session_message LIMIT 1",
+    "SELECT message_id, session_id, ordinal, type, data FROM session_part LIMIT 1",
+  ],
+  v1: [
+    "SELECT id, directory, time_created, time_updated FROM session LIMIT 1",
+    "SELECT id, session_id, time_created, data FROM message LIMIT 1",
+    "SELECT id, message_id, session_id, time_created, data FROM part LIMIT 1",
+  ],
+};
+
+/**
+ * Text of one element of a JSON content array, for use over `json_each(...) AS c`.
+ * A plain string element is text; an object counts when its `type` is "text"
+ * and its `text` is a string; anything else is NULL. The `c.type` check runs
+ * first because `json_extract` throws on a string element, and one odd row must
+ * not fail the session.
+ *
+ * The `group_concat` around this builds the whole joined string inside SQLite
+ * before `substr` caps what reaches JavaScript. That stays bounded by one row's
+ * `data`, which SQLite already holds, so it is left uncapped on purpose.
+ */
+const CONTENT_ELEMENT_TEXT = `CASE c.type
+                WHEN 'text' THEN c.value
+                WHEN 'object' THEN CASE
+                  WHEN json_extract(c.value, '$.type') = 'text'
+                    AND json_type(c.value, '$.text') = 'text'
+                  THEN json_extract(c.value, '$.text')
+                END
+              END`;
+
 /** Query bounds shared by every native session adapter. */
 export interface SessionQuery {
   readonly maxFiles: number;
@@ -356,13 +393,18 @@ function openCodeFailure(cause: unknown): Error {
   if (message.startsWith(OPENCODE_UNSUPPORTED_SCHEMA) || message.startsWith("OpenCode ")) {
     return cause instanceof Error ? cause : new Error(message);
   }
-  const reason = /no such (table|column)/iu.test(message)
-    ? `${OPENCODE_UNSUPPORTED_SCHEMA} (${message})`
-    : /locked|busy/iu.test(message)
-      ? "OpenCode store is locked"
-      : /not a database|malformed|corrupt/iu.test(message)
-        ? "OpenCode store is corrupt or not SQLite"
-        : `OpenCode store could not be read (${message})`;
+  const missing = /no such (table|column): ([\w.]+)/iu.exec(message);
+  const reason = missing
+    ? `${OPENCODE_UNSUPPORTED_SCHEMA}: ${missing[1].toLowerCase()} ${missing[2]} is missing`
+    : /no such (table|column)/iu.test(message)
+      ? `${OPENCODE_UNSUPPORTED_SCHEMA}: an expected table or column is missing`
+      : /malformed JSON|JSON (path|cannot)/iu.test(message)
+        ? "OpenCode session has a malformed JSON row"
+      : /database is locked|SQLITE_BUSY/iu.test(message)
+        ? "OpenCode store is locked"
+        : /file is not a database|database disk image is malformed|SQLITE_CORRUPT|SQLITE_NOTADB/iu.test(message)
+          ? "OpenCode store is corrupt or not SQLite"
+          : `OpenCode store could not be read (${compactText(message, 160) ?? "unknown error"})`;
   return new Error(reason, { cause });
 }
 
@@ -623,12 +665,12 @@ function readOpenCodeV2(
               json_extract(doc, '$.time.completed') AS completed,
               substr(json_extract(doc, '$.text'), 1, ?) AS text,
               length(json_extract(doc, '$.text')) AS text_length,
-              (SELECT substr(group_concat(json_extract(c.value, '$.text'), char(10)), 1, ?)
+              (SELECT substr(group_concat(${CONTENT_ELEMENT_TEXT}, char(10)), 1, ?)
                  FROM json_each(doc, '$.content') AS c
-                 WHERE json_extract(c.value, '$.type') = 'text') AS content_text,
-              (SELECT length(group_concat(json_extract(c.value, '$.text'), char(10)))
+                 WHERE json_type(doc, '$.content') = 'array') AS content_text,
+              (SELECT length(group_concat(${CONTENT_ELEMENT_TEXT}, char(10)))
                  FROM json_each(doc, '$.content') AS c
-                 WHERE json_extract(c.value, '$.type') = 'text') AS content_text_length
+                 WHERE json_type(doc, '$.content') = 'array') AS content_text_length
        FROM m
        ORDER BY seq, id`,
     )
@@ -663,12 +705,12 @@ function readOpenCodeV2(
               substr(json_extract(doc, '$.name'), 1, 200) AS tool_name,
               substr(json_extract(doc, '$.state.input'), 1, ?) AS tool_input,
               length(json_extract(doc, '$.state.input')) AS tool_input_length,
-              (SELECT substr(group_concat(json_extract(c.value, '$.text'), char(10)), 1, ?)
+              (SELECT substr(group_concat(${CONTENT_ELEMENT_TEXT}, char(10)), 1, ?)
                  FROM json_each(doc, '$.state.content') AS c
-                 WHERE json_extract(c.value, '$.type') = 'text') AS tool_output,
-              (SELECT length(group_concat(json_extract(c.value, '$.text'), char(10)))
+                 WHERE json_type(doc, '$.state.content') = 'array') AS tool_output,
+              (SELECT length(group_concat(${CONTENT_ELEMENT_TEXT}, char(10)))
                  FROM json_each(doc, '$.state.content') AS c
-                 WHERE json_extract(c.value, '$.type') = 'text') AS tool_output_length
+                 WHERE json_type(doc, '$.state.content') = 'array') AS tool_output_length
        FROM p
        ORDER BY seq, ordinal`,
     )
@@ -830,6 +872,7 @@ function openCodeAdapter(databasePath: string): SessionAdapter {
       }
       try {
         const schema = withOpenCodeDatabase(databasePath, signal, (database, version) => {
+          for (const probe of OPENCODE_SCHEMA_PROBES[version]) database.prepare(probe).get();
           listOpenCodeSessions(database, version, 1);
           return version;
         });
