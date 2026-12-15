@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { Effect, Schema } from "effect";
+import { Effect, Result, Schema } from "effect";
 import { assessCaptureHealth, resolveCentralUrl } from "./capture-paths.ts";
 import {
   inspectTranscript,
@@ -26,6 +26,7 @@ import {
   renderFlowingRecall,
   renderInspect,
   renderLocalHits,
+  renderSkipped,
   renderRemote,
   type ToolPayload,
   ToolPayloadSchema,
@@ -248,7 +249,7 @@ const runSearch = Effect.fn("SessionEngine.search")(function* (input: SearchInpu
     } satisfies ToolPayload;
   }
   const store = yield* SessionStore;
-  const { hits: localHits, truncatedFiles } = yield* store.searchLocal({
+  const { hits: localHits, truncatedFiles, skipped } = yield* store.searchLocal({
     query: input.query,
     agent: input.agent,
     limit: input.limit,
@@ -261,6 +262,7 @@ const runSearch = Effect.fn("SessionEngine.search")(function* (input: SearchInpu
       "Effect v4 local engine. Use flowing recall before raw evidence drill-down.",
       ...(truncatedFiles > 0 && !localHits.some((hit) => hit.truncated)
         ? ["- Truncated evidence encountered in other scanned files; results may be incomplete."] : []),
+      ...renderSkipped(skipped),
       "\n## Local transcript details",
       renderLocalHits(localHits),
     ].join("\n"),
@@ -278,6 +280,7 @@ const runSearch = Effect.fn("SessionEngine.search")(function* (input: SearchInpu
       machine: input.machine,
       localHits,
       truncatedFiles,
+      skipped,
     },
   } satisfies ToolPayload;
 });
@@ -417,31 +420,51 @@ const runExpand = Effect.fn("SessionEngine.expand")(function* (input: ExpandInpu
   } satisfies ToolPayload;
 });
 
+/** Minimum spare hits fetched so chunks can back-fill unreadable sessions. */
+const CHUNK_BACKFILL_MIN = 5;
+
 const runLocalChunks = Effect.fn("SessionEngine.localChunks")(function* (input: ChunksInput) {
   const store = yield* SessionStore;
-  const { hits: rawHits, truncatedFiles } = yield* store.searchLocal({
+  const { hits: rawHits, truncatedFiles, skipped: searchSkipped } = yield* store.searchLocal({
     query: input.query,
     agent: "all",
-    limit: input.limit + 1,
+    // Extra hits back-fill chunks whose session fails its second read.
+    limit: input.limit + 1 + Math.max(input.limit, CHUNK_BACKFILL_MIN),
     maxFiles: input.maxFiles,
   });
   const excluded = input.excludeCurrent
     ? rawHits.filter((hit) => currentHit(hit, input)).length
     : 0;
-  const hits = rawHits
-    .filter((hit) => !input.excludeCurrent || !currentHit(hit, input))
-    .slice(0, input.limit);
+  const candidates = rawHits.filter((hit) => !input.excludeCurrent || !currentHit(hit, input));
   const chunks: Array<{
     readonly hit: LocalSessionHit;
     readonly inspect: ReturnType<typeof inspectTranscript>;
   }> = [];
 
-  for (const hit of hits) {
-    const inspect = yield* store.inspect(
+  // A session that fails its second read drops only its own chunk; the next
+  // hit takes its place until the requested count is met or hits run out.
+  const chunkFailures = new Map<LocalSessionHit["agent"], { count: number; readonly reason: string }>();
+  for (const hit of candidates) {
+    if (chunks.length >= input.limit) break;
+    const inspected = yield* Effect.result(store.inspect(
       hit.path, escapeRegex(input.query), input.contextBefore, input.contextAfter,
-    );
-    chunks.push({ hit, inspect });
+    ));
+    if (Result.isSuccess(inspected)) {
+      chunks.push({ hit, inspect: inspected.success });
+      continue;
+    }
+    const current = chunkFailures.get(hit.agent);
+    if (current) current.count += 1;
+    else chunkFailures.set(hit.agent, { count: 1, reason: inspected.failure.message });
   }
+  const skipped = [
+    ...searchSkipped,
+    ...[...chunkFailures].map(([runtime, failure]) => ({
+      runtime,
+      reason: failure.reason,
+      unreadable: failure.count,
+    })),
+  ];
 
   const lines = [
     "# Session chunks",
@@ -455,6 +478,7 @@ const runLocalChunks = Effect.fn("SessionEngine.localChunks")(function* (input: 
     ...(input.warnings.length > 0
       ? ["- warnings:", ...input.warnings.map((warning) => `  - ${warning}`)]
       : []),
+    ...renderSkipped(skipped),
   ];
   for (const [index, chunk] of chunks.entries()) {
     lines.push(
@@ -481,6 +505,7 @@ const runLocalChunks = Effect.fn("SessionEngine.localChunks")(function* (input: 
       shown: chunks.length,
       excludedCurrent: excluded,
       truncatedFiles,
+      skipped,
       warnings: input.warnings,
       chunks: chunks.map(({ hit, inspect }) => ({
         sessionId: hit.sessionId,

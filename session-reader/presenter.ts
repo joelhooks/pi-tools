@@ -1,5 +1,5 @@
 import { Schema } from "effect";
-import type { Evidence, Extraction, InspectResult, LocalSessionHit } from "./domain.ts";
+import type { Evidence, Extraction, InspectResult, LocalSessionHit, SkippedRuntime } from "./domain.ts";
 import { compactText } from "./domain.ts";
 import type { ComposedRecallResultBoundary } from "./flowing-recall.ts";
 import type { JoelclawResult } from "./joelclaw-index.ts";
@@ -239,12 +239,25 @@ export function renderFlowingRecall(result: ComposedRecallResultBoundary): strin
   return capText(lines.join("\n"));
 }
 
+/** One note line per runtime a search or chunks call skipped. */
+export function renderSkipped(skipped: readonly SkippedRuntime[]): readonly string[] {
+  return skipped.map((entry) => {
+    if (entry.unreadable === undefined) return `- Skipped ${entry.runtime}: ${entry.reason}`;
+    const sessions = entry.unreadable === 1 ? "session" : "sessions";
+    const scope = entry.scanned === undefined
+      ? `${entry.unreadable} matched ${sessions} unreadable for chunks`
+      : `${entry.unreadable} of ${entry.scanned} scanned sessions unreadable`;
+    return `- Skipped ${entry.runtime}: ${scope} (${entry.reason})`;
+  });
+}
+
 export function renderLocalHits(hits: readonly LocalSessionHit[]): string {
   if (hits.length === 0) return "No local transcript matches found.";
   return hits
     .map((hit, index) =>
       [
         `## ${index + 1}. ${hit.agent} ${hit.sessionId ?? "unknown"}`,
+        ...(hit.title ? [`Title: ${hit.title}`] : []),
         `Path: ${hit.path}`,
         `Modified: ${hit.mtime}`,
         `Score: ${hit.score}`,
