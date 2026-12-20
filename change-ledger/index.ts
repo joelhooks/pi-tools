@@ -23,7 +23,8 @@ export default function changeLedger(pi: ExtensionAPI) {
 
   pi.on("tool_call", async (event, ctx) => {
     if (event.toolName !== "write" && event.toolName !== "edit") return;
-    const mutation = await prepareMutation(ctx.cwd, event.toolName, event.toolCallId, event.input.path);
+    // The ledger observes; it must never block the write it is recording.
+    const mutation = await prepareMutation(ctx.cwd, event.toolName, event.toolCallId, event.input.path).catch(() => null);
     if (mutation) pending.set(event.toolCallId, mutation);
   });
 

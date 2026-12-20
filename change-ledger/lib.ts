@@ -82,6 +82,25 @@ export async function blobHash(repoRoot: string, path: string): Promise<string |
   }
 }
 
+// The write tool creates missing parent directories, so a new file's directory may not exist yet: canonicalize the
+// nearest existing ancestor and rejoin the rest. realpath on the missing directory used to throw from tool_call,
+// which blocked the write (fleet issues #114 #115 #141 #178 #228 #239 #258 #266).
+export async function canonicalize(unresolvedPath: string): Promise<{ absolutePath: string; existingAncestor: string }> {
+  const missing: string[] = [];
+  let current = unresolvedPath;
+  for (;;) {
+    try {
+      const real = await realpath(current);
+      return { absolutePath: missing.length ? join(real, ...missing.reverse()) : real, existingAncestor: missing.length ? real : dirname(real) };
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return { absolutePath: unresolvedPath, existingAncestor: parent };
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
 export async function prepareMutation(
   cwd: string,
   operation: "write" | "edit",
@@ -89,11 +108,8 @@ export async function prepareMutation(
   suppliedPath: unknown,
 ): Promise<PendingMutation | null> {
   if (typeof suppliedPath !== "string" || !suppliedPath.trim()) return null;
-  const unresolvedPath = resolve(cwd, suppliedPath);
-  const absolutePath = await realpath(unresolvedPath).catch(async () =>
-    join(await realpath(dirname(unresolvedPath)), basename(unresolvedPath))
-  );
-  const repo = await repoIdentity(absolutePath).catch(() => null) ?? await repoIdentity(dirname(absolutePath));
+  const { absolutePath, existingAncestor } = await canonicalize(resolve(cwd, suppliedPath));
+  const repo = await repoIdentity(existingAncestor);
   if (!repo) return null;
   const canonicalPath = relative(repo.worktreePath, absolutePath).replaceAll("\\", "/");
   if (canonicalPath === ".." || canonicalPath.startsWith("../") || isAbsolute(canonicalPath)) return null;

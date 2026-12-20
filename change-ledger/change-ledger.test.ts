@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import changeLedger from "./index.ts";
@@ -63,6 +63,23 @@ describe.serial("Pi change ledger", () => {
     expect(record.commitStatus).toBe("uncommitted");
     expect(record.runId).toBe("session-a");
     expect(record.path).toBe("file.txt");
+  });
+
+  test("a write into a missing parent directory is not blocked and is recorded", async () => {
+    const root = await fixture();
+    const state = join(root, "state");
+    process.env.PI_CHANGE_LEDGER_STATE_DIR = state;
+    const ledger = join(state, `${new Date().toISOString().slice(0, 10)}.jsonl`);
+    const { emit } = harness(root);
+    await emit("session_start"); await emit("turn_start");
+    await emit("tool_call", { toolName: "write", toolCallId: "nested", input: { path: "new/deep/dir/x.md" } });
+    await mkdir(join(root, "new", "deep", "dir"), { recursive: true });
+    await writeFile(join(root, "new", "deep", "dir", "x.md"), "hi\n");
+    await emit("tool_result", { toolName: "write", toolCallId: "nested", isError: false });
+    const [record] = await records(ledger);
+    expect(record.path).toBe("new/deep/dir/x.md");
+    expect(record.preBlobHash).toBeNull();
+    expect(record.postBlobHash).toBe(git(root, "hash-object", "new/deep/dir/x.md"));
   });
 
   test("does not record failed tool results", async () => {
