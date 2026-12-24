@@ -4,7 +4,7 @@
  * Fetches a web page, strips navigation/clutter/ads, returns clean markdown
  * with metadata header (title, author, date, domain, word count).
  *
- * Requires: defuddle-cli installed globally (npm i -g @anthropic/defuddle-cli or similar)
+ * Requires: the defuddle command (npm package `defuddle`, https://github.com/kepano/defuddle)
  *
  * Command: /fetch <url> — extract markdown from the prompt
  */
@@ -121,7 +121,7 @@ export default function (pi: ExtensionAPI) {
 				};
 			} catch (err: any) {
 				const msg = err.message?.includes("ENOENT")
-					? "defuddle CLI not found. Install: npm i -g @anthropic/defuddle-cli"
+					? "defuddle CLI not found on this host. Install: npm i -g --prefix ~/.local --ignore-scripts defuddle@0.19.13. Until then, use curl or web_search."
 					: err.message?.includes("ETIMEDOUT") || err.message?.includes("timeout")
 						? `Timed out fetching ${params.url}`
 						: `Failed to fetch ${params.url}: ${err.message}`;
